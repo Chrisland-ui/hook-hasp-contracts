@@ -29,7 +29,11 @@
 //!   max_fee_amount`) and submits, paying the network's XLM fee itself.
 //!   Requires **both** the user's and the executor's authorization — collects
 //!   the fee and forwards the target call atomically: if either step fails, the
-//!   whole transaction (including the fee collection) reverts.
+//!   whole transaction (including the fee collection) reverts. A successful
+//!   `forward` also publishes a `SponsoredCallExecuted` event alongside the
+//!   upstream `FeeCollected`/`ForwardExecuted` pair, giving account-history
+//!   indexers a domain-named record of every sponsored call — see
+//!   `docs/EVENT_INDEXING_SCHEMA.json`.
 //! - `enable_fee_token` / `disable_fee_token` — manager-gated allowlist
 //!   management for which tokens `forward` accepts as a fee. The allowlist is
 //!   disabled (all tokens accepted) until the first token is enabled — see
@@ -46,7 +50,9 @@
 //! other authorization the account signs.
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol, Val, Vec};
+use soroban_sdk::{
+    contract, contractevent, contractimpl, symbol_short, Address, Env, Symbol, Val, Vec,
+};
 use stellar_access::access_control::{grant_role_no_auth, set_admin, AccessControl};
 use stellar_fee_abstraction::{
     collect_fee_and_invoke, set_allowed_fee_token, sweep_token, FeeAbstractionApproval,
@@ -55,6 +61,29 @@ use stellar_macros::only_role;
 
 const MANAGER_ROLE: Symbol = symbol_short!("manager");
 const EXECUTOR_ROLE: Symbol = symbol_short!("executor");
+
+/// Event emitted when a sponsored (gasless) call has been executed through
+/// `forward`, published only after both the fee collection and the target
+/// invocation succeeded — a reverting forward rolls back this event along
+/// with everything else in the transaction.
+///
+/// The upstream `stellar-fee-abstraction` helpers already publish the
+/// generic `FeeCollected`/`ForwardExecuted` events for the same
+/// transaction; this contract-level event exists so account-history indexers
+/// (see `docs/EVENT_INDEXING_SCHEMA.json`) can surface a relayer-sponsored
+/// call as its own, domain-named activity-feed row keyed on the sponsored
+/// user rather than decoding the generic pair.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsoredCallExecuted {
+    #[topic]
+    pub user: Address,
+    #[topic]
+    pub target_contract: Address,
+    pub fee_token: Address,
+    pub fee_amount: i128,
+    pub target_fn: Symbol,
+}
 
 #[contract]
 pub struct FeeForwarder;
@@ -109,7 +138,7 @@ impl FeeForwarder {
         user: Address,
         relayer: Address,
     ) -> Val {
-        collect_fee_and_invoke(
+        let result = collect_fee_and_invoke(
             e,
             &fee_token,
             fee_amount,
@@ -121,7 +150,18 @@ impl FeeForwarder {
             &user,
             &e.current_contract_address(),
             FeeAbstractionApproval::Lazy,
-        )
+        );
+
+        SponsoredCallExecuted {
+            user: user.clone(),
+            target_contract: target_contract.clone(),
+            fee_token,
+            fee_amount,
+            target_fn,
+        }
+        .publish(e);
+
+        result
     }
 
     /// Adds `token` to the fee-token allowlist. Manager-gated.

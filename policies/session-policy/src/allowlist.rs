@@ -46,6 +46,20 @@ pub struct SessionUninstalled {
     pub context_rule_id: u32,
 }
 
+/// Event emitted when a session key's authorization is revoked by removing
+/// its installed session policy. Published alongside
+/// [`SessionUninstalled`] by `uninstall` so account-history indexers (see
+/// `docs/EVENT_INDEXING_SCHEMA.json`) can surface session revocation as its
+/// own activity-feed row without having to infer it from the uninstall
+/// event's semantics.
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct SessionRevoked {
+    #[topic]
+    pub smart_account: Address,
+    pub context_rule_id: u32,
+}
+
 /// Installation parameters for the session (method allowlist) policy.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -268,6 +282,9 @@ pub fn install(
 ///
 /// * topics - `["session_uninstalled", smart_account: Address]`
 /// * data - `[context_rule_id: u32]`
+/// * topics - `["session_revoked", smart_account: Address]` / data -
+///   `[context_rule_id: u32]` — same uninstall, published as an explicit
+///   session-revocation record for account-history indexing.
 pub fn uninstall(e: &Env, context_rule: &ContextRule, smart_account: &Address) {
     // Require authorization from the smart_account
     smart_account.require_auth();
@@ -281,5 +298,8 @@ pub fn uninstall(e: &Env, context_rule: &ContextRule, smart_account: &Address) {
     e.storage().persistent().remove(&key);
 
     SessionUninstalled { smart_account: smart_account.clone(), context_rule_id: context_rule.id }
+        .publish(e);
+
+    SessionRevoked { smart_account: smart_account.clone(), context_rule_id: context_rule.id }
         .publish(e);
 }

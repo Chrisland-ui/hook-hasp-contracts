@@ -1,0 +1,1012 @@
+{
+  "schema_version": "1.0.0",
+  "updated_for_dependency_pins": {
+    "soroban-sdk": "26.1.0",
+    "stellar-accounts": "0.7.2",
+    "stellar-contract-utils": "0.7.2",
+    "stellar-fee-abstraction": "0.7.2",
+    "stellar-access": "0.7.2",
+    "stellar-tokens": "0.7.2"
+  },
+  "purpose": "Authoritative catalog of every contract event a hook-hasp account-history indexer or Activity Feed must decode. The backend Event Indexer API and the frontend feed component in the hook-hasp-frontend repository consume this file as their source of truth for event names, topic/data layouts, and feed categories.",
+  "soroban_event_encoding": {
+    "topics": "Every event below is produced by a `#[contractevent]` struct. topics[0] is the event's snake_case name as a Soroban Symbol (e.g. `AccountCreated` -> `account_created`); the remaining topics are the `#[topic]`-annotated struct fields, in declaration order.",
+    "data": "The non-`#[topic]` struct fields, in declaration order, encoded as a single ScVal vector in the event's data payload.",
+    "emitter": "Events are attributed to the contract whose execution frame called `.publish()` — for wrapper contracts that delegate to `stellar-accounts`/`stellar-fee-abstraction` helpers, that is the wrapper contract's own address, never the upstream crate's.",
+    "revert_rollback": "Soroban discards all events emitted inside a transaction (or auth sub-tree) that reverts. No event ever records a failed or rejected action; failed actions are observable only through failed-transaction result codes (see `failed_transaction_error_codes`).",
+    "contract_events_vs_system": "`getEvents` also returns `system` events (contract/ledger auth) and `diagnostic` events (`fn_return`/`error`/`debug`). Indexers should persist only `contract` events as activity rows, while optionally joining `diagnostic` events for failed-transaction context."
+  },
+  "type_vocabulary": {
+    "Address": "Stellar contract/account address (strkey `C...`/`G...`), decoded from ScAddress.",
+    "BytesN<32>": "32-byte WASM hash, decoded to lowercase hex.",
+    "Symbol": "Soroban symbol, printable ASCII.",
+    "String": "Soroban string, UTF-8.",
+    "bool": "ScBool.",
+    "u32": "ScU32 (ledger sequences, rule/signer/policy ids).",
+    "i128": "ScI128 (token amounts in smallest units; `*_usd`/`spending_limit_usd` fields are whole USD as documented by their emitting policy).",
+    "Vec<T>": "ScVector of the element type (e.g. `Vec<Symbol>`, `Vec<Address>`, `Vec<u32>`).",
+    "Map<K,V>": "ScMap entries (e.g. weighted-threshold `signer_weights: Map<Signer, u32>`).",
+    "Option<u32>": "ScVec with 0 or 1 element (Soroban optional).",
+    "Signer": "Enum from `stellar-accounts`: `{ Delegated(Address) }` (built-in signature verification, keyed by the wallet address) or `{ External(Address, Bytes) }` (verifier contract address plus the raw public key the verifier checks against).",
+    "ContextRuleType": "Enum from `stellar-accounts`: `Default`, `CallContract(Address)`, or `CreateContract(BytesN<32>)`.",
+    "Context": "`soroban_sdk::auth::Context` enum as seen by `__check_auth`: `Contract(ContractContext { contract, fn_name, args })` or `CreateContractHostFn(CreateContractHostFnContext { salt, executable })`. Indexers should decode defensively and treat the payload as raw JSON when the variant is unrecognized."
+  },
+  "categories": [
+    { "id": "account", "label": "Account lifecycle", "description": "Account creation, satellite contract deployment, and upgrades." },
+    { "id": "signer", "label": "Signers & policies", "description": "Signer and policy registration, attachment to, and removal from context rules." },
+    { "id": "policy", "label": "Policy configuration", "description": "Policy contract installs, threshold/limit changes, and uninstalls." },
+    { "id": "session", "label": "Sessions", "description": "Session-key rule creation, enforcement, and revocation." },
+    { "id": "relay", "label": "Gasless relays", "description": "Sponsored calls, fee collection, fee-token allowlist changes, and sweeps through the fee forwarder." },
+    { "id": "treasury", "label": "Treasury", "description": "Timelock vault and vesting schedule movements (deposits, withdrawals, claims, schedule creation)." },
+    { "id": "token", "label": "Token transfers", "description": "SEP-41 transfer/approve/mint/burn events emitted by the token contracts an account holds (see `external_token_events`)." },
+    { "id": "admin", "label": "Contract administration", "description": "Role grants/revocations and admin changes on shared singleton contracts." }
+  ],
+  "explorer_link_templates": {
+    "testnet": {
+      "stellar_expert": {
+        "transaction": "https://testnet.steexp.com/tx/{tx_hash}",
+        "contract": "https://testnet.steexp.com/account/{address}",
+        "ledger": "https://testnet.steexp.com/sequence/{ledger}"
+      },
+      "stellarchain": {
+        "transaction": "https://testnet.stellarchain.io/transactions/{tx_hash}",
+        "contract": "https://testnet.stellarchain.io/contracts/{address}",
+        "ledger": "https://testnet.stellarchain.io/ledgers/{ledger}"
+      }
+    },
+    "mainnet": {
+      "stellar_expert": {
+        "transaction": "https://steexp.com/tx/{tx_hash}",
+        "contract": "https://steexp.com/account/{address}",
+        "ledger": "https://steexp.com/sequence/{ledger}"
+      }
+    },
+    "note": "Every activity row must deep-link its transaction hash and ledger sequence to the explorer of the active network; `{tx_hash}` is the hex transaction hash and `{ledger}` the ledger sequence."
+  },
+  "contracts": [
+    {
+      "name": "AccountFactory",
+      "package": "factory-contract",
+      "path": "account-factory/contracts/factory-contract",
+      "deployment": "singleton, deployed once per network before any account exists",
+      "events": [
+        {
+          "name": "AccountCreated",
+          "topic": "account_created",
+          "category": "account",
+          "emitted_by": ["create_account"],
+          "summary": "Account {account} was created (deterministically derived and deployed). Emitted only on first deployment; the idempotent re-run path returns the existing address without emitting.",
+          "topics": [],
+          "data": [
+            { "name": "account", "type": "Address" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "LatchSmartAccount",
+      "package": "smart-account",
+      "path": "latch-smart-account",
+      "deployment": "one instance per account, deployed by the account factory",
+      "own_events": [
+        {
+          "name": "ContractDeployed",
+          "topic": "contract_deployed",
+          "category": "account",
+          "emitted_by": ["deploy_contract"],
+          "summary": "The account deployed satellite contract {address} (wasm {wasm_hash}) and recorded it at the next deployed-contract index.",
+          "topics": [
+            { "name": "address", "type": "Address" }
+          ],
+          "data": [
+            { "name": "wasm_hash", "type": "BytesN<32>" }
+          ]
+        }
+      ],
+      "inherited_events": {
+        "source": { "crate": "stellar-accounts", "version": "0.7.2", "module": "smart_account" },
+        "emitter_note": "Published by the smart account instance itself, since the account contract's frame calls the upstream helpers.",
+        "events": [
+          {
+            "name": "ContextRuleAdded",
+            "topic": "context_rule_added",
+            "category": "session",
+            "emitted_by": ["add_context_rule", "__constructor (initial Default rule)"],
+            "summary": "Context rule {context_rule_id} (`{name}`) was added with type {context_type}.",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "name", "type": "String" },
+              { "name": "context_type", "type": "ContextRuleType" },
+              { "name": "valid_until", "type": "Option<u32>" },
+              { "name": "signer_ids", "type": "Vec<u32>" },
+              { "name": "policy_ids", "type": "Vec<u32>" }
+            ]
+          },
+          {
+            "name": "ContextRuleMetaUpdated",
+            "topic": "context_rule_meta_updated",
+            "category": "session",
+            "emitted_by": ["update_context_rule_name", "update_context_rule_valid_until"],
+            "summary": "Context rule {context_rule_id} metadata changed (name now `{name}`, valid_until {valid_until}).",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "name", "type": "String" },
+              { "name": "valid_until", "type": "Option<u32>" }
+            ]
+          },
+          {
+            "name": "ContextRuleRemoved",
+            "topic": "context_rule_removed",
+            "category": "session",
+            "emitted_by": ["remove_context_rule"],
+            "summary": "Context rule {context_rule_id} was removed — this is the on-chain record of a session key or rule being deleted.",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": []
+          },
+          {
+            "name": "SignerAdded",
+            "topic": "signer_added",
+            "category": "signer",
+            "emitted_by": ["add_signer", "batch_add_signer"],
+            "summary": "Signer {signer_id} was attached to context rule {context_rule_id}.",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "signer_id", "type": "u32" }
+            ]
+          },
+          {
+            "name": "SignerRemoved",
+            "topic": "signer_removed",
+            "category": "signer",
+            "emitted_by": ["remove_signer"],
+            "summary": "Signer {signer_id} was detached from context rule {context_rule_id}.",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "signer_id", "type": "u32" }
+            ]
+          },
+          {
+            "name": "PolicyAdded",
+            "topic": "policy_added",
+            "category": "signer",
+            "emitted_by": ["add_policy"],
+            "summary": "Policy {policy_id} ({policy address resolved via the registry}) was attached to context rule {context_rule_id}; the policy contract's own install event carries its parameters.",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "policy_id", "type": "u32" }
+            ]
+          },
+          {
+            "name": "PolicyRemoved",
+            "topic": "policy_removed",
+            "category": "signer",
+            "emitted_by": ["remove_policy"],
+            "summary": "Policy {policy_id} was detached from context rule {context_rule_id}.",
+            "topics": [
+              { "name": "context_rule_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "policy_id", "type": "u32" }
+            ]
+          },
+          {
+            "name": "SignerRegistered",
+            "topic": "signer_registered",
+            "category": "signer",
+            "emitted_by": ["add_signer (registering a new signer key)"],
+            "summary": "Signer {signer_id} was registered in the account's global signer registry.",
+            "topics": [
+              { "name": "signer_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "signer", "type": "Signer" }
+            ]
+          },
+          {
+            "name": "SignerDeregistered",
+            "topic": "signer_deregistered",
+            "category": "signer",
+            "emitted_by": ["remove_signer (last reference dropped)"],
+            "summary": "Signer {signer_id} was deregistered from the account's signer registry.",
+            "topics": [
+              { "name": "signer_id", "type": "u32" }
+            ],
+            "data": []
+          },
+          {
+            "name": "PolicyRegistered",
+            "topic": "policy_registered",
+            "category": "signer",
+            "emitted_by": ["add_policy (first install of a policy address)"],
+            "summary": "Policy {policy_id} at address {policy} was registered in the account's policy registry.",
+            "topics": [
+              { "name": "policy_id", "type": "u32" }
+            ],
+            "data": [
+              { "name": "policy", "type": "Address" }
+            ]
+          },
+          {
+            "name": "PolicyDeregistered",
+            "topic": "policy_deregistered",
+            "category": "signer",
+            "emitted_by": ["remove_policy (last reference dropped)"],
+            "summary": "Policy {policy_id} was deregistered from the account's policy registry.",
+            "topics": [
+              { "name": "policy_id", "type": "u32" }
+            ],
+            "data": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "LatchVerifiers",
+      "packages": ["ed25519-verifier", "p256-verifier", "secp256k1-verifier", "webauthn-verifier"],
+      "path": "latch-verifiers",
+      "deployment": "stateless singletons shared across all accounts",
+      "events": [],
+      "note": "Verifiers only check signatures and mutate no storage, so they emit no events. Their addresses appear inside Signer payloads of smart-account events instead."
+    },
+    {
+      "name": "ThresholdPolicy",
+      "package": "threshold-policy",
+      "path": "policies/threshold-policy",
+      "deployment": "singleton; installed automatically by the factory for multi-signer accounts",
+      "inherited_events": {
+        "source": { "crate": "stellar-accounts", "version": "0.7.2", "module": "policies::simple_threshold" },
+        "emitter_note": "Published by the threshold-policy contract, since the policy contract's frame calls the upstream helpers.",
+        "events": [
+          {
+            "name": "SimpleEnforced",
+            "topic": "simple_enforced",
+            "category": "policy",
+            "emitted_by": ["enforce"],
+            "summary": "Threshold policy authorized context rule {context_rule_id} with {authenticated_signers.length} signer(s).",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context", "type": "Context" },
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "authenticated_signers", "type": "Vec<Signer>" }
+            ]
+          },
+          {
+            "name": "SimpleInstalled",
+            "topic": "simple_installed",
+            "category": "policy",
+            "emitted_by": ["install"],
+            "summary": "Threshold policy installed on rule {context_rule_id} with M-of-N threshold {threshold}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "threshold", "type": "u32" }
+            ]
+          },
+          {
+            "name": "SimpleThresholdChanged",
+            "topic": "simple_threshold_changed",
+            "category": "policy",
+            "emitted_by": ["set_threshold"],
+            "summary": "Threshold for rule {context_rule_id} changed to {threshold}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "threshold", "type": "u32" }
+            ]
+          },
+          {
+            "name": "SimpleUninstalled",
+            "topic": "simple_uninstalled",
+            "category": "policy",
+            "emitted_by": ["uninstall"],
+            "summary": "Threshold policy uninstalled from rule {context_rule_id}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "WeightedThresholdPolicy",
+      "package": "weighted-threshold-policy",
+      "path": "policies/weighted-threshold-policy",
+      "deployment": "singleton; installed manually on existing accounts",
+      "inherited_events": {
+        "source": { "crate": "stellar-accounts", "version": "0.7.2", "module": "policies::weighted_threshold" },
+        "events": [
+          {
+            "name": "WeightedEnforced",
+            "topic": "weighted_enforced",
+            "category": "policy",
+            "emitted_by": ["enforce"],
+            "summary": "Weighted policy authorized context rule {context_rule_id}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context", "type": "Context" },
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "authenticated_signers", "type": "Vec<Signer>" }
+            ]
+          },
+          {
+            "name": "WeightedInstalled",
+            "topic": "weighted_installed",
+            "category": "policy",
+            "emitted_by": ["install"],
+            "summary": "Weighted policy installed on rule {context_rule_id} with threshold {threshold} and per-signer weights {signer_weights}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "threshold", "type": "u32" },
+              { "name": "signer_weights", "type": "Map<Signer, u32>" }
+            ]
+          },
+          {
+            "name": "WeightedThresholdChanged",
+            "topic": "weighted_threshold_changed",
+            "category": "policy",
+            "emitted_by": ["set_threshold"],
+            "summary": "Weighted threshold for rule {context_rule_id} changed to {threshold}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "threshold", "type": "u32" }
+            ]
+          },
+          {
+            "name": "WeightedSignerWeightChanged",
+            "topic": "weighted_signer_weight_changed",
+            "category": "policy",
+            "emitted_by": ["set_signer_weight"],
+            "summary": "Signer {signer} weight on rule {context_rule_id} changed to {weight}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "signer", "type": "Signer" },
+              { "name": "weight", "type": "u32" }
+            ]
+          },
+          {
+            "name": "WeightedUninstalled",
+            "topic": "weighted_uninstalled",
+            "category": "policy",
+            "emitted_by": ["uninstall"],
+            "summary": "Weighted policy uninstalled from rule {context_rule_id}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "SessionPolicy",
+      "package": "session-policy",
+      "path": "policies/session-policy",
+      "deployment": "singleton",
+      "events": [
+        {
+          "name": "SessionInstalled",
+          "topic": "session_installed",
+          "category": "session",
+          "emitted_by": ["install"],
+          "summary": "Session policy installed on rule {context_rule_id}, permitting functions {allowed_fns} on the rule's `CallContract` target.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "allowed_fns", "type": "Vec<Symbol>" }
+          ]
+        },
+        {
+          "name": "SessionEnforced",
+          "topic": "session_enforced",
+          "category": "session",
+          "emitted_by": ["enforce"],
+          "summary": "Session key used rule {context_rule_id} to call `{fn_name}`.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "fn_name", "type": "Symbol" }
+          ]
+        },
+        {
+          "name": "SessionUninstalled",
+          "topic": "session_uninstalled",
+          "category": "session",
+          "emitted_by": ["uninstall"],
+          "summary": "Session policy removed from rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" }
+          ]
+        },
+        {
+          "name": "SessionRevoked",
+          "topic": "session_revoked",
+          "category": "session",
+          "emitted_by": ["uninstall"],
+          "summary": "Session key authorization revoked: the installed session policy for rule {context_rule_id} of account {smart_account} was removed. Published together with `session_uninstalled` in the same transaction; the feed should render them as one revocation row (dedupe by `(tx_hash, contract, context_rule_id)`).",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "SpendingLimitPolicy",
+      "package": "spending-limit-policy",
+      "path": "policies/spending-limit-policy",
+      "deployment": "singleton",
+      "inherited_events": {
+        "source": { "crate": "stellar-accounts", "version": "0.7.2", "module": "policies::spending_limit" },
+        "events": [
+          {
+            "name": "SpendingLimitInstalled",
+            "topic": "spending_limit_installed",
+            "category": "policy",
+            "emitted_by": ["install"],
+            "summary": "Spending limit of {spending_limit} (token smallest units) per rolling {period_ledgers} ledgers installed on rule {context_rule_id}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "spending_limit", "type": "i128" },
+              { "name": "period_ledgers", "type": "u32" }
+            ]
+          },
+          {
+            "name": "SpendingLimitChanged",
+            "topic": "spending_limit_changed",
+            "category": "policy",
+            "emitted_by": ["set_spending_limit"],
+            "summary": "Spending limit for rule {context_rule_id} changed to {spending_limit}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "spending_limit", "type": "i128" }
+            ]
+          },
+          {
+            "name": "SpendingLimitEnforced",
+            "topic": "spending_limit_enforced",
+            "category": "policy",
+            "emitted_by": ["enforce"],
+            "summary": "Transfer of {amount} passed rule {context_rule_id}; rolling-window total now {total_spent_in_period}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context", "type": "Context" },
+              { "name": "context_rule_id", "type": "u32" },
+              { "name": "amount", "type": "i128" },
+              { "name": "total_spent_in_period", "type": "i128" }
+            ]
+          },
+          {
+            "name": "SpendingLimitUninstalled",
+            "topic": "spending_limit_uninstalled",
+            "category": "policy",
+            "emitted_by": ["uninstall"],
+            "summary": "Spending limit policy removed from rule {context_rule_id}.",
+            "topics": [
+              { "name": "smart_account", "type": "Address" }
+            ],
+            "data": [
+              { "name": "context_rule_id", "type": "u32" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "MultiTokenSpendingLimitPolicy",
+      "package": "multi-token-spending-limit-policy",
+      "path": "policies/multi-token-spending-limit-policy",
+      "deployment": "singleton",
+      "events": [
+        {
+          "name": "MultiTokenLimitInstalled",
+          "topic": "multi_token_limit_installed",
+          "category": "policy",
+          "emitted_by": ["install"],
+          "summary": "Oracle-denominated USD cap of {spending_limit_usd} per rolling {period_ledgers} ledgers installed on rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "spending_limit_usd", "type": "i128" },
+            { "name": "period_ledgers", "type": "u32" }
+          ]
+        },
+        {
+          "name": "MultiTokenLimitEnforced",
+          "topic": "multi_token_limit_enforced",
+          "category": "policy",
+          "emitted_by": ["enforce"],
+          "summary": "Transfer of {token} priced at {amount_usd} whole USD passed rule {context_rule_id}; rolling USD total now {total_spent_usd}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "token", "type": "Address" },
+            { "name": "amount_usd", "type": "i128" },
+            { "name": "total_spent_usd", "type": "i128" }
+          ]
+        },
+        {
+          "name": "MultiTokenLimitUninstalled",
+          "topic": "multi_token_limit_uninstalled",
+          "category": "policy",
+          "emitted_by": ["uninstall"],
+          "summary": "Multi-token spending limit removed from rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ParameterScopedPolicy",
+      "package": "parameter-scoped-policy",
+      "path": "policies/parameter-scoped-policy",
+      "deployment": "singleton",
+      "events": [
+        {
+          "name": "ConditionsInstalled",
+          "topic": "conditions_installed",
+          "category": "policy",
+          "emitted_by": ["install"],
+          "summary": "Parameter conditions installed on rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" }
+          ]
+        },
+        {
+          "name": "ConditionsEnforced",
+          "topic": "conditions_enforced",
+          "category": "policy",
+          "emitted_by": ["enforce"],
+          "summary": "Parameter conditions on rule {context_rule_id} authorized `{fn_name}`.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "fn_name", "type": "Symbol" }
+          ]
+        },
+        {
+          "name": "ConditionsUninstalled",
+          "topic": "conditions_uninstalled",
+          "category": "policy",
+          "emitted_by": ["uninstall"],
+          "summary": "Parameter conditions removed from rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "RecipientAllowlistPolicy",
+      "package": "recipient-allowlist-policy",
+      "path": "policies/recipient-allowlist-policy",
+      "deployment": "singleton",
+      "events": [
+        {
+          "name": "RecipientInstalled",
+          "topic": "recipient_installed",
+          "category": "policy",
+          "emitted_by": ["install"],
+          "summary": "Recipient allowlist {allowed_recipients} installed on rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "allowed_recipients", "type": "Vec<Address>" }
+          ]
+        },
+        {
+          "name": "RecipientEnforced",
+          "topic": "recipient_enforced",
+          "category": "policy",
+          "emitted_by": ["enforce"],
+          "summary": "Recipient policy on rule {context_rule_id} authorized a transfer to {recipient}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" },
+            { "name": "recipient", "type": "Address" }
+          ]
+        },
+        {
+          "name": "RecipientUninstalled",
+          "topic": "recipient_uninstalled",
+          "category": "policy",
+          "emitted_by": ["uninstall"],
+          "summary": "Recipient allowlist removed from rule {context_rule_id}.",
+          "topics": [
+            { "name": "smart_account", "type": "Address" }
+          ],
+          "data": [
+            { "name": "context_rule_id", "type": "u32" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FeeForwarder",
+      "package": "fee-forwarder",
+      "path": "fee-forwarder",
+      "deployment": "singleton; executor role reserved for latch-relayer operating addresses",
+      "own_events": [
+        {
+          "name": "SponsoredCallExecuted",
+          "topic": "sponsored_call_executed",
+          "category": "relay",
+          "emitted_by": ["forward"],
+          "summary": "Relayer-sponsored (gasless) call executed for {user}: `{target_fn}` on {target_contract}, fee {fee_amount} of {fee_token}. Published only after the atomic fee collection and target invocation both succeeded.",
+          "topics": [
+            { "name": "user", "type": "Address" },
+            { "name": "target_contract", "type": "Address" }
+          ],
+          "data": [
+            { "name": "fee_token", "type": "Address" },
+            { "name": "fee_amount", "type": "i128" },
+            { "name": "target_fn", "type": "Symbol" }
+          ]
+        }
+      ],
+      "inherited_events": [
+        {
+          "source": { "crate": "stellar-fee-abstraction", "version": "0.7.2" },
+          "events": [
+            {
+              "name": "FeeCollected",
+              "topic": "fee_collected",
+              "category": "relay",
+              "emitted_by": ["forward (fee collection step)"],
+              "summary": "Fee of {amount} {token} collected from {user} for {recipient}.",
+              "topics": [
+                { "name": "user", "type": "Address" },
+                { "name": "recipient", "type": "Address" }
+              ],
+              "data": [
+                { "name": "token", "type": "Address" },
+                { "name": "amount", "type": "i128" }
+              ]
+            },
+            {
+              "name": "ForwardExecuted",
+              "topic": "forward_executed",
+              "category": "relay",
+              "emitted_by": ["forward (target invocation step)"],
+              "summary": "Call `{target_fn}` forwarded to {target_contract} on behalf of {user}.",
+              "topics": [
+                { "name": "user", "type": "Address" },
+                { "name": "target_contract", "type": "Address" }
+              ],
+              "data": [
+                { "name": "target_fn", "type": "Symbol" },
+                { "name": "target_args", "type": "Vec<Val>" }
+              ]
+            },
+            {
+              "name": "FeeTokenAllowlistUpdated",
+              "topic": "fee_token_allowlist_updated",
+              "category": "relay",
+              "emitted_by": ["enable_fee_token", "disable_fee_token"],
+              "summary": "Fee token {token} allowlisted: {allowed}.",
+              "topics": [
+                { "name": "token", "type": "Address" }
+              ],
+              "data": [
+                { "name": "allowed", "type": "bool" }
+              ]
+            },
+            {
+              "name": "TokensSwept",
+              "topic": "tokens_swept",
+              "category": "relay",
+              "emitted_by": ["sweep_tokens"],
+              "summary": "{amount} of {token} swept from the fee forwarder to {recipient}.",
+              "topics": [
+                { "name": "token", "type": "Address" },
+                { "name": "recipient", "type": "Address" }
+              ],
+              "data": [
+                { "name": "amount", "type": "i128" }
+              ]
+            }
+          ]
+        },
+        {
+          "source": { "crate": "stellar-access", "version": "0.7.2", "module": "access_control" },
+          "events": [
+            {
+              "name": "RoleGranted",
+              "topic": "role_granted",
+              "category": "admin",
+              "emitted_by": ["__constructor", "grant_role"],
+              "summary": "Role `{role}` granted to {account} by {caller}.",
+              "topics": [
+                { "name": "role", "type": "Symbol" },
+                { "name": "account", "type": "Address" }
+              ],
+              "data": [
+                { "name": "caller", "type": "Address" }
+              ]
+            },
+            {
+              "name": "RoleRevoked",
+              "topic": "role_revoked",
+              "category": "admin",
+              "emitted_by": ["revoke_role"],
+              "summary": "Role `{role}` revoked from {account} by {caller}.",
+              "topics": [
+                { "name": "role", "type": "Symbol" },
+                { "name": "account", "type": "Address" }
+              ],
+              "data": [
+                { "name": "caller", "type": "Address" }
+              ]
+            },
+            {
+              "name": "RoleAdminChanged",
+              "topic": "role_admin_changed",
+              "category": "admin",
+              "emitted_by": ["set_role_admin"],
+              "summary": "Admin role for `{role}` changed from `{previous_admin_role}` to `{new_admin_role}`.",
+              "topics": [
+                { "name": "role", "type": "Symbol" }
+              ],
+              "data": [
+                { "name": "previous_admin_role", "type": "Symbol" },
+                { "name": "new_admin_role", "type": "Symbol" }
+              ]
+            },
+            {
+              "name": "AdminTransferInitiated",
+              "topic": "admin_transfer_initiated",
+              "category": "admin",
+              "emitted_by": ["transfer_admin (initiation)"],
+              "summary": "Admin transfer from {current_admin} to {new_admin} initiated, expiring at ledger {live_until_ledger}.",
+              "topics": [
+                { "name": "current_admin", "type": "Address" }
+              ],
+              "data": [
+                { "name": "new_admin", "type": "Address" },
+                { "name": "live_until_ledger", "type": "u32" }
+              ]
+            },
+            {
+              "name": "AdminTransferCompleted",
+              "topic": "admin_transfer_completed",
+              "category": "admin",
+              "emitted_by": ["accept_admin"],
+              "summary": "Admin transfer to {new_admin} completed (previous admin {previous_admin}).",
+              "topics": [
+                { "name": "new_admin", "type": "Address" }
+              ],
+              "data": [
+                { "name": "previous_admin", "type": "Address" }
+              ]
+            },
+            {
+              "name": "AdminRenounced",
+              "topic": "admin_renounced",
+              "category": "admin",
+              "emitted_by": ["renounce_admin"],
+              "summary": "Admin {admin} renounced the admin role.",
+              "topics": [
+                { "name": "admin", "type": "Address" }
+              ],
+              "data": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "TimelockVault",
+      "package": "timelock-vault",
+      "path": "templates/timelock-vault",
+      "deployment": "template contract deployed per vault",
+      "events": [
+        {
+          "name": "Deposited",
+          "topic": "deposited",
+          "category": "treasury",
+          "emitted_by": ["deposit"],
+          "summary": "{from} deposited {amount} of {token} into the timelock vault.",
+          "topics": [
+            { "name": "token", "type": "Address" }
+          ],
+          "data": [
+            { "name": "from", "type": "Address" },
+            { "name": "amount", "type": "i128" }
+          ]
+        },
+        {
+          "name": "Withdrawn",
+          "topic": "withdrawn",
+          "category": "treasury",
+          "emitted_by": ["withdraw"],
+          "summary": "{to} withdrew {amount} of {token} from the timelock vault.",
+          "topics": [
+            { "name": "token", "type": "Address" }
+          ],
+          "data": [
+            { "name": "to", "type": "Address" },
+            { "name": "amount", "type": "i128" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "VestingSchedule",
+      "package": "vesting-schedule",
+      "path": "templates/vesting-schedule",
+      "deployment": "template contract deployed per schedule",
+      "events": [
+        {
+          "name": "ScheduleCreated",
+          "topic": "schedule_created",
+          "category": "treasury",
+          "emitted_by": ["__constructor"],
+          "summary": "Vesting schedule created for {owner}: {total_amount} of {token} vesting ledgers {start_ledger}..{end_ledger} (cliff {cliff_ledger}).",
+          "topics": [
+            { "name": "owner", "type": "Address" },
+            { "name": "token", "type": "Address" }
+          ],
+          "data": [
+            { "name": "total_amount", "type": "i128" },
+            { "name": "start_ledger", "type": "u32" },
+            { "name": "cliff_ledger", "type": "Option<u32>" },
+            { "name": "end_ledger", "type": "u32" }
+          ]
+        },
+        {
+          "name": "Claimed",
+          "topic": "claimed",
+          "category": "treasury",
+          "emitted_by": ["claim"],
+          "summary": "{to} claimed {amount} of vested tokens for owner {owner} at ledger {ledger}.",
+          "topics": [
+            { "name": "owner", "type": "Address" },
+            { "name": "to", "type": "Address" }
+          ],
+          "data": [
+            { "name": "amount", "type": "i128" },
+            { "name": "ledger", "type": "u32" }
+          ]
+        }
+      ]
+    }
+  ],
+  "external_token_events": {
+    "description": "Token movements affecting an account also appear as SEP-41 token-contract events. They are emitted by the token contract (or the Stellar Asset Contract wrapping a classic asset), not by any hook-hasp contract, so they must be indexed by watching the account's token balances/allowances and the token contract ids the account interacts with.",
+    "event_names": ["transfer", "mint", "burn", "approve"],
+    "decode_guidance": "Soroban token implementations published via `stellar-tokens` emit events whose topics carry the event name plus the involved addresses and whose data carries amounts; classic SAC events additionally embed the wrapped asset. Decode the event name symbol and preserve the raw JSON for the expandable raw view rather than assuming a fixed field layout across token implementations.",
+    "feed_usage": "Render these rows in the `token` category, linking amounts to the token contract's explorer page."
+  },
+  "activity_feed_mappings": {
+    "description": "How the canonical Activity Feed rows named in the frontend issue map onto the events catalogued above. Anything the contracts do not emit is stated explicitly rather than guessed.",
+    "rows": {
+      "AccountCreated": {
+        "events": ["account_created"],
+        "notes": "Emitted by the factory on first deployment only."
+      },
+      "ContextRuleAdded": {
+        "events": ["context_rule_added", "context_rule_meta_updated", "context_rule_removed"],
+        "notes": "A rule's full lifecycle, including session-key rules, is covered by these three smart-account events."
+      },
+      "SignerProposalCreated": {
+        "events": [],
+        "notes": "No signer-proposal flow exists on-chain: signer changes are applied directly and atomically via add/remove signer. Surface signer rotations using `signer_registered`, `signer_added`, `signer_removed` and `signer_deregistered`. Introducing an on-chain proposal/vote lifecycle would be a contract feature, not an indexing change, and is tracked separately."
+      },
+      "SignerProposalExecuted": {
+        "events": [],
+        "notes": "See `SignerProposalCreated`: render `signer_added`/`signer_removed` (plus policy attach/detach events) as the executed signer-set change."
+      },
+      "SponsoredCallExecuted": {
+        "events": ["sponsored_call_executed", "fee_collected", "forward_executed"],
+        "notes": "The dedicated `sponsored_call_executed` event is emitted by the fee forwarder on every successful `forward`; the two upstream events fire in the same transaction and carry the fee and forwarded-call details."
+      },
+      "SessionRevoked": {
+        "events": ["session_revoked", "session_uninstalled", "context_rule_removed"],
+        "notes": "`session_revoked` is published by the session policy contract whenever a session policy is uninstalled; deleting the underlying context rule on the account emits `context_rule_removed`."
+      },
+      "CircuitBreakerTripped": {
+        "events": [],
+        "notes": "A tripped limit reverts the transaction, and Soroban discards events of reverted transactions, so no event can ever record a trip. Surface trips from failed transactions using `failed_transaction_error_codes`, rendering the tx hash, contract, ledger and the decoded error reason."
+      },
+      "Deposited": { "events": ["deposited"], "notes": "Timelock vault template." },
+      "Withdrawn": { "events": ["withdrawn"], "notes": "Timelock vault template." },
+      "Claimed": { "events": ["claimed"], "notes": "Vesting schedule template." }
+    }
+  },
+  "failed_transaction_error_codes": {
+    "description": "Contract error codes worth decoding into human-readable rows when the indexer surfaces failed transactions (the only place limit trips and policy rejections are visible).",
+    "codes": [
+      { "contract": "spending-limit-policy (stellar-accounts::policies::spending_limit)", "code": 3221, "name": "SpendingLimitExceeded", "summary": "Rolling spending limit exceeded — circuit breaker trip." },
+      { "contract": "spending-limit-policy (stellar-accounts::policies::spending_limit)", "code": 3222, "name": "InvalidLimitOrPeriod", "summary": "Invalid spending limit or period supplied." },
+      { "contract": "spending-limit-policy (stellar-accounts::policies::spending_limit)", "code": 3224, "name": "HistoryCapacityExceeded", "summary": "Spending history capacity exceeded." },
+      { "contract": "multi-token-spending-limit-policy", "code": 8, "name": "SpendingLimitExceeded", "summary": "Rolling USD spending limit exceeded — circuit breaker trip." },
+      { "contract": "multi-token-spending-limit-policy", "code": 9, "name": "HistoryCapacityExceeded", "summary": "Spending history capacity exceeded." },
+      { "contract": "multi-token-spending-limit-policy", "code": 7, "name": "StaleOraclePrice", "summary": "Oracle price older than the accepted staleness bound — transfer blocked." },
+      { "contract": "smart-account (stellar-accounts::smart_account)", "code": 3000, "name": "SmartAccountError codes", "summary": "Error codes 3000+ come from the shared smart-account error enum (unauthorized context, signer/policy validation failures); decode against the pinned stellar-accounts version." },
+      { "contract": "latch-smart-account", "code": 4000, "name": "DeployedContractNotFound", "summary": "Queried deployed-contract index does not exist." },
+      { "contract": "latch-smart-account", "code": 4001, "name": "MathOverflow", "summary": "Deployed-contract counter reached u32::MAX." }
+    ]
+  },
+  "indexer_and_feed_guidance": {
+    "pagination": "Use cursor-based pagination keyed on `(ledger_sequence, tx_index_order, event_index)` so infinite scroll is stable while new activity arrives; never offset-based pagination.",
+    "filter_facets": ["category (categories[].id)", "ledger range (from/to)", "signer address (decode Address fields and Signer payloads)", "tx hash (exact match)", "contract id"],
+    "live_updates": "The backend indexer API is the primary source; when it is unavailable, fall back to Soroban RPC `getEvents` polling filtered on the known contract ids with the topic layouts in this file.",
+    "export": "CSV/JSON exports must include every row across all loaded pages: timestamp (derived from ledger close time), ledger sequence, tx hash, contract id and name, event name/topic, decoded fields, and the raw ScVal JSON payload.",
+    "raw_details": "Persist the raw decoded event JSON per row so the feed's expand-for-details view never re-decodes from the schema."
+  },
+  "excluded_contracts": [
+    { "path": "account-factory/contracts/dummy-account", "reason": "Test-only stub used by factory-contract tests; never deployed." },
+    { "path": "account-factory/contracts/dummy-singleton", "reason": "Test-only stub used by factory-contract tests; never deployed." },
+    { "path": "demo/modified-ed25519-verifier", "reason": "Demo/reference code, not deployed for real use; emits no events." }
+  ]
+}
